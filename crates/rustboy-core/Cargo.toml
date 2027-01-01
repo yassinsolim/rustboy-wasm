@@ -1,0 +1,10 @@
+[package]
+name = "rustboy-core"
+description = "Game Boy (DMG-01) emulator core: SM83 CPU, PPU, APU, timers, cartridges and debugger views"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
