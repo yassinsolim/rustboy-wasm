@@ -1,12 +1,16 @@
 //! Scanline PPU. Mode timing is dot-accurate to one M-cycle; pixels of a line
 //! are composed at once when mode 3 ends.
 
+use crate::color::PaletteRam;
 use crate::mmu::interrupt;
 use crate::state::StateIo;
 
 pub const SCREEN_WIDTH: usize = 160;
 pub const SCREEN_HEIGHT: usize = 144;
 const PIXELS: usize = SCREEN_WIDTH * SCREEN_HEIGHT;
+const VRAM_BANK: usize = 0x2000;
+/// What a Game Boy Color shows while the LCD is off.
+const WHITE: u16 = 0x7fff;
 const DOTS_PER_LINE: u16 = 456;
 const OAM_SCAN_DOTS: u16 = 80;
 const LINES: u8 = 154;
@@ -24,11 +28,16 @@ mod lcdc {
     pub const LCD_ENABLE: u8 = 0x80;
 }
 
-/// Sprite attribute bits.
+/// Attribute bits of sprites and, on CGB, of background map cells. The low
+/// three bits are the CGB palette number.
 pub mod attribute {
+    /// CGB tile bank.
+    pub const BANK: u8 = 0x08;
+    /// DMG palette: OBP1 instead of OBP0.
     pub const PALETTE: u8 = 0x10;
     pub const FLIP_X: u8 = 0x20;
     pub const FLIP_Y: u8 = 0x40;
+    /// Background colours 1-3 cover the sprite.
     pub const BEHIND_BG: u8 = 0x80;
 }
 
@@ -41,9 +50,21 @@ pub enum Mode {
     Drawing = 3,
 }
 
+/// One composed background line, before sprites.
+struct Line {
+    colors: [u8; SCREEN_WIDTH],
+    /// CGB map attributes of each pixel; zero on DMG.
+    attributes: [u8; SCREEN_WIDTH],
+}
+
 #[derive(Clone)]
 pub struct Ppu {
-    pub vram: Box<[u8; 0x2000]>,
+    cgb: bool,
+    /// Two banks; DMG uses only the first.
+    vram: Box<[u8; 2 * VRAM_BANK]>,
+    vram_bank: u8,
+    pub bg_palettes: PaletteRam,
+    pub obj_palettes: PaletteRam,
     pub oam: [u8; 0xa0],
     pub lcdc: u8,
     /// Interrupt-select bits 3-6 of STAT.
@@ -73,16 +94,22 @@ pub struct Ppu {
     /// The STAT interrupt fires when this OR of all sources rises.
     stat_line: bool,
     pending: u8,
-    back: Box<[u8; PIXELS]>,
-    front: Box<[u8; PIXELS]>,
+    hblank_started: bool,
+    back: Box<[u16; PIXELS]>,
+    front: Box<[u16; PIXELS]>,
     /// Set at every VBlank; the host clears it.
     pub frame_ready: bool,
 }
 
 impl Ppu {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(cgb: bool) -> Self {
+        let blank = if cgb { WHITE } else { 0 };
         Self {
-            vram: Box::new([0; 0x2000]),
+            cgb,
+            vram: Box::new([0; 2 * VRAM_BANK]),
+            vram_bank: 0,
+            bg_palettes: PaletteRam::new(),
+            obj_palettes: PaletteRam::new(),
             oam: [0; 0xa0],
             lcdc: 0x91,
             stat_select: 0,
@@ -106,14 +133,38 @@ impl Ppu {
             window_triggered: false,
             stat_line: false,
             pending: 0,
-            back: Box::new([0; PIXELS]),
-            front: Box::new([0; PIXELS]),
+            hblank_started: false,
+            back: Box::new([blank; PIXELS]),
+            front: Box::new([blank; PIXELS]),
             frame_ready: false,
         }
     }
 
-    pub fn framebuffer(&self) -> &[u8] {
+    /// See [`crate::GameBoy::framebuffer`].
+    pub fn framebuffer(&self) -> &[u16] {
         &self.front[..]
+    }
+
+    /// The VRAM bank mapped for the CPU.
+    pub fn vram_bank(&self) -> u8 {
+        self.vram_bank
+    }
+
+    fn vram_index(&self, addr: u16) -> usize {
+        usize::from(self.vram_bank & 1) * VRAM_BANK + usize::from(addr & 0x1fff)
+    }
+
+    pub(crate) fn read_vram(&self, addr: u16) -> u8 {
+        self.vram[self.vram_index(addr)]
+    }
+
+    pub(crate) fn write_vram(&mut self, addr: u16, value: u8) {
+        self.vram[self.vram_index(addr)] = value;
+    }
+
+    /// Whether mode 0 was entered since the last call.
+    pub(crate) fn take_hblank(&mut self) -> bool {
+        std::mem::take(&mut self.hblank_started)
     }
 
     /// The mode STAT reports.
@@ -164,6 +215,7 @@ impl Ppu {
                 } else if self.dot == self.drawing_start + self.drawing_dots {
                     self.render_line();
                     self.mode = Mode::HBlank;
+                    self.hblank_started = true;
                 }
             }
             self.update_stat_line();
@@ -263,6 +315,11 @@ impl Ppu {
             0xff49 => self.obp1,
             0xff4a => self.wy,
             0xff4b => self.wx,
+            0xff4f if self.cgb => self.vram_bank | 0xfe,
+            0xff68 if self.cgb => self.bg_palettes.read_index(),
+            0xff6a if self.cgb => self.obj_palettes.read_index(),
+            0xff69 if self.cgb && !self.vram_read_locked() => self.bg_palettes.read_data(),
+            0xff6b if self.cgb && !self.vram_read_locked() => self.obj_palettes.read_data(),
             _ => 0xff,
         }
     }
@@ -289,6 +346,17 @@ impl Ppu {
             0xff49 => self.obp1 = value,
             0xff4a => self.wy = value,
             0xff4b => self.wx = value,
+            0xff4f if self.cgb => self.vram_bank = value & 1,
+            0xff68 if self.cgb => self.bg_palettes.write_index(value),
+            0xff6a if self.cgb => self.obj_palettes.write_index(value),
+            0xff69 if self.cgb => {
+                let locked = self.vram_write_locked();
+                self.bg_palettes.write_data(value, locked);
+            }
+            0xff6b if self.cgb => {
+                let locked = self.vram_write_locked();
+                self.obj_palettes.write_data(value, locked);
+            }
             _ => {}
         }
     }
@@ -301,7 +369,7 @@ impl Ppu {
             self.visible_mode = Mode::HBlank;
             self.ly = 0;
             self.stat_line = self.coincidence && self.stat_select & 0x40 != 0;
-            self.front.fill(0);
+            self.blank();
         } else if !was_on && self.lcd_enabled() {
             // The first line after power-on skips the OAM scan: mode 0 is
             // reported until drawing starts.
@@ -315,11 +383,20 @@ impl Ppu {
         }
     }
 
+    pub(crate) fn blank(&mut self) {
+        self.front.fill(if self.cgb { WHITE } else { 0 });
+    }
+
     fn window_visible(&self) -> bool {
         self.lcdc & lcdc::WINDOW_ENABLE != 0
-            && self.lcdc & lcdc::BG_ENABLE != 0
+            && self.background_enabled()
             && self.window_triggered
             && self.wx <= 166
+    }
+
+    /// On CGB, LCDC bit 0 only controls priority; see `render_sprites`.
+    fn background_enabled(&self) -> bool {
+        self.cgb || self.lcdc & lcdc::BG_ENABLE != 0
     }
 
     /// OAM offsets of the first ten sprites overlapping the line.
@@ -341,62 +418,99 @@ impl Ppu {
     }
 
     fn render_line(&mut self) {
-        let mut colors = [0u8; SCREEN_WIDTH];
-        if self.lcdc & lcdc::BG_ENABLE != 0 {
-            self.render_background(&mut colors);
+        let mut line = Line {
+            colors: [0; SCREEN_WIDTH],
+            attributes: [0; SCREEN_WIDTH],
+        };
+        if self.background_enabled() {
+            self.render_background(&mut line);
         }
-        let mut shades = colors.map(|c| shade(self.bgp, c));
+        let mut pixels = [0u16; SCREEN_WIDTH];
+        for (x, pixel) in pixels.iter_mut().enumerate() {
+            *pixel = if self.cgb {
+                self.bg_palettes.color(line.attributes[x], line.colors[x])
+            } else {
+                u16::from(shade(self.bgp, line.colors[x]))
+            };
+        }
         if self.lcdc & lcdc::OBJ_ENABLE != 0 {
-            self.render_sprites(&colors, &mut shades);
+            self.render_sprites(&line, &mut pixels);
         }
         let start = usize::from(self.line) * SCREEN_WIDTH;
-        self.back[start..start + SCREEN_WIDTH].copy_from_slice(&shades);
+        self.back[start..start + SCREEN_WIDTH].copy_from_slice(&pixels);
     }
 
-    fn render_background(&mut self, colors: &mut [u8; SCREEN_WIDTH]) {
+    fn render_background(&mut self, line: &mut Line) {
         let window_start = if self.window_visible() {
             usize::from(self.wx.saturating_sub(7))
         } else {
             SCREEN_WIDTH
         };
         let y = self.line.wrapping_add(self.scy);
-        for (x, color) in colors[..window_start].iter_mut().enumerate() {
-            let x = (x as u8).wrapping_add(self.scx);
-            *color = self.map_pixel(self.lcdc & lcdc::BG_MAP != 0, x, y);
+        let map = self.lcdc & lcdc::BG_MAP != 0;
+        for x in 0..window_start {
+            let map_x = (x as u8).wrapping_add(self.scx);
+            (line.colors[x], line.attributes[x]) = self.map_pixel(map, map_x, y);
         }
         if window_start < SCREEN_WIDTH {
             let clipped = 7u8.saturating_sub(self.wx);
-            for (x, color) in colors[window_start..].iter_mut().enumerate() {
-                let map = self.lcdc & lcdc::WINDOW_MAP != 0;
-                *color = self.map_pixel(map, x as u8 + clipped, self.window_line);
+            let map = self.lcdc & lcdc::WINDOW_MAP != 0;
+            for x in window_start..SCREEN_WIDTH {
+                let map_x = (x - window_start) as u8 + clipped;
+                (line.colors[x], line.attributes[x]) = self.map_pixel(map, map_x, self.window_line);
             }
             self.window_line += 1;
         }
     }
 
-    fn map_pixel(&self, high_map: bool, x: u8, y: u8) -> u8 {
+    /// Colour index and attributes of one pixel of a background map.
+    fn map_pixel(&self, high_map: bool, x: u8, y: u8) -> (u8, u8) {
         let map = if high_map { 0x1c00 } else { 0x1800 };
-        let tile = self.vram[map + usize::from(y >> 3) * 32 + usize::from(x >> 3)];
+        let cell = map + usize::from(y >> 3) * 32 + usize::from(x >> 3);
+        let tile = self.vram[cell];
+        let attributes = if self.cgb {
+            self.vram[VRAM_BANK + cell]
+        } else {
+            0
+        };
         let index = if self.lcdc & lcdc::TILE_DATA != 0 || tile >= 0x80 {
             usize::from(tile)
         } else {
             256 + usize::from(tile)
         };
-        self.tile_pixel(index, x & 7, y & 7)
+        let flip = |position: u8, bit: u8| {
+            if attributes & bit != 0 {
+                7 - (position & 7)
+            } else {
+                position & 7
+            }
+        };
+        let color = self.tile_pixel(
+            usize::from(attributes & attribute::BANK != 0),
+            index,
+            flip(x, attribute::FLIP_X),
+            flip(y, attribute::FLIP_Y),
+        );
+        (color, attributes)
     }
 
-    /// Colour index (0-3) of one pixel of tile 0-383.
-    pub fn tile_pixel(&self, tile: usize, x: u8, y: u8) -> u8 {
-        let offset = tile * 16 + usize::from(y) * 2;
+    /// Colour index (0-3) of one pixel of tile 0-383 in VRAM bank 0 or 1.
+    pub fn tile_pixel(&self, bank: usize, tile: usize, x: u8, y: u8) -> u8 {
+        let offset = bank * VRAM_BANK + tile * 16 + usize::from(y) * 2;
         let bit = 7 - x;
         (self.vram[offset] >> bit & 1) | (self.vram[offset + 1] >> bit & 1) << 1
     }
 
-    fn render_sprites(&self, bg: &[u8; SCREEN_WIDTH], shades: &mut [u8; SCREEN_WIDTH]) {
+    fn render_sprites(&self, bg: &Line, pixels: &mut [u16; SCREEN_WIDTH]) {
         let (mut found, count) = self.sprites_on_line();
         let found = &mut found[..count];
-        // Smaller X wins, then lower OAM position.
-        found.sort_by_key(|&offset| (self.oam[usize::from(offset) + 1], offset));
+        if !self.cgb {
+            // Smaller X wins, then lower OAM position. CGB uses only the latter.
+            found.sort_by_key(|&offset| (self.oam[usize::from(offset) + 1], offset));
+        }
+        // With LCDC bit 0 clear, CGB sprites cover the background regardless
+        // of either priority bit.
+        let sprites_on_top = self.cgb && self.lcdc & lcdc::BG_ENABLE == 0;
         let mut claimed = [false; SCREEN_WIDTH];
         for &offset in found.iter() {
             let offset = usize::from(offset);
@@ -415,11 +529,7 @@ impl Ppu {
                 }
                 tile
             };
-            let palette = if attr & attribute::PALETTE != 0 {
-                self.obp1
-            } else {
-                self.obp0
-            };
+            let bank = usize::from(self.cgb && attr & attribute::BANK != 0);
             for column in 0..8u8 {
                 let screen_x = (usize::from(x) + usize::from(column)).wrapping_sub(8);
                 if screen_x >= SCREEN_WIDTH || claimed[screen_x] {
@@ -430,22 +540,32 @@ impl Ppu {
                 } else {
                     column
                 };
-                let color = self.tile_pixel(usize::from(tile), tile_x, row & 7);
+                let color = self.tile_pixel(bank, usize::from(tile), tile_x, row & 7);
                 if color == 0 {
                     continue;
                 }
                 // The winning sprite hides lower-priority ones even when the
                 // background then covers it.
                 claimed[screen_x] = true;
-                if attr & attribute::BEHIND_BG == 0 || bg[screen_x] == 0 {
-                    shades[screen_x] = shade(palette, color);
+                let behind = (attr | bg.attributes[screen_x]) & attribute::BEHIND_BG != 0;
+                if bg.colors[screen_x] != 0 && behind && !sprites_on_top {
+                    continue;
                 }
+                pixels[screen_x] = if self.cgb {
+                    self.obj_palettes.color(attr, color)
+                } else if attr & attribute::PALETTE != 0 {
+                    u16::from(shade(self.obp1, color))
+                } else {
+                    u16::from(shade(self.obp0, color))
+                };
             }
         }
     }
 
     pub(crate) fn sync(&mut self, io: &mut impl StateIo) {
         io.bytes(&mut self.vram[..]);
+        self.bg_palettes.sync(io);
+        self.obj_palettes.sync(io);
         io.bytes(&mut self.oam);
         for register in [
             &mut self.lcdc,
@@ -462,6 +582,7 @@ impl Ppu {
             &mut self.line,
             &mut self.window_line,
             &mut self.pending,
+            &mut self.vram_bank,
         ] {
             io.u8(register);
         }
@@ -481,8 +602,9 @@ impl Ppu {
         io.bool(&mut self.window_triggered);
         io.bool(&mut self.stat_line);
         io.bool(&mut self.coincidence);
-        io.bytes(&mut self.back[..]);
-        io.bytes(&mut self.front[..]);
+        io.bool(&mut self.hblank_started);
+        io.picture(&mut self.back[..]);
+        io.picture(&mut self.front[..]);
     }
 }
 

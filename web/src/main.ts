@@ -16,6 +16,7 @@ const HOMEBREW = [
   { name: "Star Breaker", text: "Space shooter. A fires.", label: [0xf2e9d0, 0xe0793c, 0x7c2b3a, 0x1a1030] },
   { name: "Brick Blitz", text: "Brick breaker. A launches.", label: [0xf6ecd2, 0xe3a23b, 0xa83a4a, 0x2a1838] },
   { name: "Sprite Lab", text: "Synth toy. A plays a note.", label: [0xe8f3e4, 0x7fc4a4, 0x2f7480, 0x12263c] },
+  { name: "Prism Runner", text: "Game Boy Color arcade.", label: [0xf5f2e8, 0x4db6e5, 0xc94f8a, 0x14172b] },
 ] as const;
 const MAX_ROM_BYTES = 8 * 1024 * 1024;
 const HOLD_SPEED = 4;
@@ -49,6 +50,8 @@ let paused = false;
 let speed = 1;
 let keyFast = false;
 let padFast = false;
+let keyRewind = false;
+let btnRewind = false;
 let frameCount = 0;
 let lastDebug = 0;
 let lastBattery = 0;
@@ -87,11 +90,11 @@ function insert(rom: Uint8Array, name: string, homebrew: number | null): void {
   document.querySelectorAll<HTMLElement>("#carts button").forEach((button, i) => {
     button.setAttribute("aria-pressed", String(i === homebrew));
   });
-  const warning = cartridge.requiresColor
-    ? " It was made for Game Boy Color only, so it may not run."
-    : cartridge.checksumOk
-      ? ""
-      : " Its header checksum is wrong; the file may be damaged.";
+  const bezelLabel = document.querySelector(".bezel-line span");
+  if (bezelLabel) bezelLabel.textContent = cartridge.color ? "160×144 · 32,768 colours" : "160×144 · 4 shades";
+  const warning = cartridge.checksumOk
+    ? ""
+    : " Its header checksum is wrong; the file may be damaged.";
   say(`${name} is running.${warning}`);
 }
 
@@ -271,6 +274,14 @@ function tick(now: number): void {
   pollGamepads();
   showButtons();
   if (paused) return;
+  if (keyRewind || btnRewind) {
+    if (emulator.rewindFrame()) {
+      emulator.dropAudio();
+      paint();
+      refreshDebugger();
+    }
+    return;
+  }
   pacer.speed = keyFast || padFast ? HOLD_SPEED : speed;
   const frames = pacer.due(now);
   if (frames > 0) {
@@ -288,6 +299,18 @@ function tick(now: number): void {
 }
 
 byId("pause").addEventListener("click", () => setPaused(!paused));
+const rewindBtn = byId("rewind");
+rewindBtn.addEventListener("pointerdown", () => {
+  btnRewind = true;
+  if (paused && emulator.rewindFrame()) {
+    emulator.dropAudio();
+    paint();
+    refreshDebugger();
+  }
+});
+rewindBtn.addEventListener("pointerup", () => (btnRewind = false));
+rewindBtn.addEventListener("pointerleave", () => (btnRewind = false));
+rewindBtn.addEventListener("pointercancel", () => (btnRewind = false));
 byId("debug-run").addEventListener("click", () => setPaused(!paused));
 byId("step").addEventListener("click", stepOpcode);
 byId("step-frame").addEventListener("click", stepFrame);
@@ -351,11 +374,20 @@ window.addEventListener("keydown", (event) => {
   } else if (event.code === "Tab" && !event.shiftKey) {
     event.preventDefault();
     keyFast = true;
+  } else if (event.code === "Backspace") {
+    event.preventDefault();
+    keyRewind = true;
+    if (paused && emulator.rewindFrame()) {
+      emulator.dropAudio();
+      paint();
+      refreshDebugger();
+    }
   }
 });
 window.addEventListener("keyup", (event) => {
   input.set(event.code, 0);
   if (event.code === "Tab") keyFast = false;
+  if (event.code === "Backspace") keyRewind = false;
 });
 window.addEventListener("blur", () => {
   input.releaseAll();

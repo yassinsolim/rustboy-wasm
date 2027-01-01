@@ -8,12 +8,16 @@ interface Exports {
   load_rom(): number;
   cartridge_info(): number;
   run_frame(): number;
+  rewind_frame(): number;
+  rewind_len(): number;
+  set_color_correction(on: number): void;
   step(): number;
   reset(): void;
   set_buttons(mask: number): void;
   set_palette(c0: number, c1: number, c2: number, c3: number): void;
   render_screen(): number;
   render_atlas(): number;
+  render_atlas_bank(bank: number): number;
   audio_len(): number;
   audio_ptr(): number;
   clear_audio(): void;
@@ -33,6 +37,7 @@ export interface CartridgeInfo {
   title: string;
   mapper: string;
   battery: boolean;
+  color: boolean;
   requiresColor: boolean;
   checksumOk: boolean;
   /** Identifies the ROM for saves. */
@@ -109,6 +114,18 @@ export class Emulator {
     return this.#wasm.run_frame();
   }
 
+  rewindFrame(): boolean {
+    return this.#wasm.rewind_frame() !== 0;
+  }
+
+  rewindLen(): number {
+    return this.#wasm.rewind_len();
+  }
+
+  setColorCorrection(on: boolean): void {
+    this.#wasm.set_color_correction(on ? 1 : 0);
+  }
+
   step(): number {
     return this.#wasm.step();
   }
@@ -132,8 +149,8 @@ export class Emulator {
   }
 
   /** RGBA view into WebAssembly memory; valid until the next call. */
-  atlas(): Uint8Array<ArrayBuffer> {
-    const pointer = this.#wasm.render_atlas();
+  atlas(bank = 0): Uint8Array<ArrayBuffer> {
+    const pointer = bank === 0 ? this.#wasm.render_atlas() : this.#wasm.render_atlas_bank(bank);
     return this.#view(pointer, ATLAS.width * ATLAS.height * 4);
   }
 

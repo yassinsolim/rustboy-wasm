@@ -60,7 +60,7 @@ fn tile_atlas_places_tiles_in_rows_of_16() {
     gb.bus.write(0x8001 + 383 * 16 + 14, 0x01);
     let colors = [[0; 4], [1, 1, 1, 255], [2, 2, 2, 255], [3, 3, 3, 255]];
     let mut out = vec![9; 128 * 192 * 4];
-    render_tile_atlas(&gb.bus.ppu, &colors, &mut out);
+    render_tile_atlas(&gb.bus.ppu, 0, &colors, &mut out);
     let at = |x: usize, y: usize| out[(y * 128 + x) * 4];
     assert_eq!((at(8, 8), at(127, 191)), (1, 2));
     assert_eq!(out.iter().filter(|&&b| b == 255).count(), 2);

@@ -1,6 +1,8 @@
 //! Runs hardware test ROMs (blargg and mooneye conventions) and prints one
 //! verdict per file. The ROMs are not part of this repository:
 //! `cargo run --release -p rustboy-core --example conformance -- FILES...`
+//! The header picks the console; `--dmg` and `--cgb` override it for the files
+//! that follow.
 
 use rustboy_core::GameBoy;
 
@@ -35,8 +37,21 @@ fn verdict(gb: &GameBoy) -> Option<bool> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut passed, mut total) = (0, 0);
+    let mut console = None;
     for path in std::env::args().skip(1) {
-        let mut gb = GameBoy::new(&std::fs::read(&path)?)?;
+        match path.as_str() {
+            "--dmg" => console = Some(false),
+            "--cgb" => console = Some(true),
+            _ => {}
+        }
+        if path.starts_with("--") {
+            continue;
+        }
+        let rom = std::fs::read(&path)?;
+        let mut gb = match console {
+            Some(color) => GameBoy::with_color(&rom, color)?,
+            None => GameBoy::new(&rom)?,
+        };
         let mut result = None;
         'run: for _ in 0..FRAME_LIMIT {
             let frame_end = gb.bus.cycles() + u64::from(rustboy_core::FRAME_CYCLES);

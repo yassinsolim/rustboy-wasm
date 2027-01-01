@@ -1,9 +1,9 @@
-//! Memory map, interrupt flags, OAM DMA and the serial port.
+//! Memory map, interrupt flags, DMA, the CGB speed switch and the serial port.
 
 use crate::apu::Apu;
 use crate::joypad::Joypad;
 use crate::mbc::Cartridge;
-use crate::ppu::Ppu;
+use crate::ppu::{Mode, Ppu};
 use crate::state::StateIo;
 use crate::timer::Timer;
 
@@ -18,6 +18,13 @@ pub mod interrupt {
 
 const DMA_LENGTH: u8 = 160;
 const SERIAL_LOG_LIMIT: usize = 4096;
+const WRAM_BANK: usize = 0x1000;
+/// Bytes per HDMA block.
+const HDMA_BLOCK: u16 = 16;
+/// T-cycles to copy one block, at either CPU speed.
+const HDMA_BLOCK_CYCLES: u64 = 32;
+/// T-cycles the CPU and the divider stand still while the speed changes.
+const SPEED_SWITCH_CYCLES: u64 = 8200;
 
 #[derive(Clone)]
 struct Dma {
@@ -30,18 +37,44 @@ struct Dma {
     delay: u8,
 }
 
+/// CGB VRAM DMA behind 0xFF51-0xFF55.
+#[derive(Clone, Default)]
+struct Hdma {
+    source: u16,
+    /// Offset into the mapped VRAM bank.
+    target: u16,
+    /// Blocks left minus one, 0x7F when finished.
+    left: u8,
+    /// A transfer that copies one block per HBlank is under way.
+    active: bool,
+    /// The current HBlank still owes its block.
+    due: bool,
+}
+
 #[derive(Clone)]
 pub struct Bus {
+    cgb: bool,
     pub cart: Cartridge,
     pub ppu: Ppu,
     pub apu: Apu,
     pub joypad: Joypad,
     timer: Timer,
-    wram: Box<[u8; 0x2000]>,
+    /// Eight banks; DMG uses only the first two.
+    wram: Box<[u8; 8 * WRAM_BANK]>,
+    /// SVBK as written; 0 also selects bank 1.
+    wram_bank: u8,
     hram: [u8; 0x7f],
     interrupt_flags: u8,
     interrupt_enable: u8,
     dma: Dma,
+    hdma: Hdma,
+    /// KEY1 bit 0: the next STOP changes the speed.
+    speed_switch_armed: bool,
+    /// In double speed, the first half of the current 4-dot step has passed.
+    half_step: bool,
+    infrared: u8,
+    /// CGB registers 0xFF72-0xFF75, which do nothing.
+    spare: [u8; 4],
     serial_data: u8,
     serial_control: u8,
     /// Bits still to shift out.
@@ -52,14 +85,16 @@ pub struct Bus {
 }
 
 impl Bus {
-    pub(crate) fn new(cart: Cartridge) -> Self {
+    pub(crate) fn new(cart: Cartridge, cgb: bool) -> Self {
         Self {
+            cgb,
             cart,
-            ppu: Ppu::new(),
-            apu: Apu::new(),
+            ppu: Ppu::new(cgb),
+            apu: Apu::new(cgb),
             joypad: Joypad::new(),
-            timer: Timer::new(),
-            wram: Box::new([0; 0x2000]),
+            timer: Timer::new(cgb),
+            wram: Box::new([0; 8 * WRAM_BANK]),
+            wram_bank: 0,
             hram: [0; 0x7f],
             interrupt_flags: interrupt::VBLANK,
             interrupt_enable: 0,
@@ -69,6 +104,14 @@ impl Bus {
                 index: DMA_LENGTH,
                 delay: 0,
             },
+            hdma: Hdma {
+                left: 0x7f,
+                ..Hdma::default()
+            },
+            speed_switch_armed: false,
+            half_step: false,
+            infrared: 0,
+            spare: [0; 4],
             serial_data: 0,
             serial_control: 0x7e,
             serial_left: 0,
@@ -77,14 +120,27 @@ impl Bus {
         }
     }
 
-    /// T-cycles since power-on.
+    /// T-cycles since power-on. One M-cycle is four, or two in double speed.
     pub fn cycles(&self) -> u64 {
         self.cycles
     }
 
+    /// Whether the machine runs as a Game Boy Color.
+    pub fn is_color(&self) -> bool {
+        self.cgb
+    }
+
+    pub fn double_speed(&self) -> bool {
+        self.timer.double_speed
+    }
+
+    /// WRAM bank mapped at 0xD000.
+    pub fn wram_bank(&self) -> u8 {
+        self.wram_bank.max(1)
+    }
+
     /// Advances everything except the CPU by one M-cycle.
     pub(crate) fn tick(&mut self) {
-        self.cycles += 4;
         if self.timer.tick() {
             self.interrupt_flags |= interrupt::TIMER;
         }
@@ -92,9 +148,7 @@ impl Bus {
             self.apu.clock_sequencer();
         }
         self.tick_dma();
-        self.interrupt_flags |= self.ppu.tick();
-        self.apu.tick();
-        self.cart.tick();
+        self.tick_fixed_clock();
         if self.timer.take_serial_edge() && self.serial_left > 0 {
             self.serial_left -= 1;
             // Nothing is plugged in, so the line reads as all ones.
@@ -103,6 +157,105 @@ impl Bus {
                 self.serial_control &= 0x7f;
                 self.interrupt_flags |= interrupt::SERIAL;
             }
+        }
+    }
+
+    /// Advances the parts that keep their pace in double speed: every other
+    /// M-cycle there, so that the PPU always moves in steps of 4 dots.
+    fn tick_fixed_clock(&mut self) {
+        if self.timer.double_speed {
+            self.cycles += 2;
+            self.half_step = !self.half_step;
+            if self.half_step {
+                return;
+            }
+        } else {
+            self.cycles += 4;
+        }
+        self.interrupt_flags |= self.ppu.tick();
+        if self.ppu.take_hblank() && self.hdma.active {
+            self.hdma.due = true;
+        }
+        self.apu.tick();
+        self.cart.tick();
+    }
+
+    /// STOP with KEY1 armed. Returns false when no switch was requested.
+    pub(crate) fn switch_speed(&mut self) -> bool {
+        if !self.speed_switch_armed {
+            return false;
+        }
+        self.speed_switch_armed = false;
+        self.half_step = false;
+        self.timer.double_speed = !self.timer.double_speed;
+        let end = self.cycles + SPEED_SWITCH_CYCLES;
+        while self.cycles < end {
+            self.tick_fixed_clock();
+        }
+        true
+    }
+
+    /// Copies the block the current HBlank owes, if any, with the CPU stalled.
+    pub(crate) fn run_hblank_dma(&mut self) {
+        if std::mem::take(&mut self.hdma.due) {
+            self.copy_hdma_block();
+            self.hdma.active = self.hdma.left != 0x7f;
+        }
+    }
+
+    fn copy_hdma_block(&mut self) {
+        for _ in 0..HDMA_BLOCK {
+            let value = match self.hdma.source {
+                // VRAM cannot be its own source.
+                0x8000..=0x9fff => 0xff,
+                addr @ 0xe000.. => self.peek(addr - 0x4000),
+                addr => self.peek(addr),
+            };
+            self.ppu.write_vram(self.hdma.target, value);
+            self.hdma.source = self.hdma.source.wrapping_add(1);
+            self.hdma.target = (self.hdma.target + 1) & 0x1fff;
+        }
+        self.hdma.left = self.hdma.left.wrapping_sub(1) & 0x7f;
+        let end = self.cycles + HDMA_BLOCK_CYCLES;
+        while self.cycles < end {
+            self.tick();
+        }
+    }
+
+    fn write_hdma(&mut self, addr: u16, value: u8) {
+        let hdma = &mut self.hdma;
+        let byte = u16::from(value);
+        match addr {
+            0xff51 => hdma.source = byte << 8 | hdma.source & 0xff,
+            0xff52 => hdma.source = hdma.source & 0xff00 | byte & 0xf0,
+            0xff53 => hdma.target = (byte & 0x1f) << 8 | hdma.target & 0xff,
+            0xff54 => hdma.target = hdma.target & 0x1f00 | byte & 0xf0,
+            _ if value & 0x80 != 0 => {
+                hdma.left = value & 0x7f;
+                hdma.active = true;
+                // Started inside HBlank or with the LCD off, the first block
+                // goes at once.
+                hdma.due = self.ppu.stat_mode() == Mode::HBlank;
+            }
+            _ if hdma.active => {
+                hdma.active = false;
+                hdma.due = false;
+            }
+            _ => {
+                hdma.left = value & 0x7f;
+                for _ in 0..=hdma.left {
+                    self.copy_hdma_block();
+                }
+            }
+        }
+    }
+
+    fn wram_index(&self, addr: u16) -> usize {
+        let offset = usize::from(addr) & (WRAM_BANK - 1);
+        if addr & 0x1000 == 0 {
+            offset
+        } else {
+            usize::from(self.wram_bank() & 7) * WRAM_BANK + offset
         }
     }
 
@@ -153,9 +306,9 @@ impl Bus {
     pub fn peek(&self, addr: u16) -> u8 {
         match addr {
             0x0000..=0x7fff => self.cart.read_rom(addr),
-            0x8000..=0x9fff => self.ppu.vram[usize::from(addr & 0x1fff)],
+            0x8000..=0x9fff => self.ppu.read_vram(addr),
             0xa000..=0xbfff => self.cart.read_ram(addr),
-            0xc000..=0xfdff => self.wram[usize::from(addr & 0x1fff)],
+            0xc000..=0xfdff => self.wram[self.wram_index(addr)],
             0xfe00..=0xfe9f => self.ppu.oam[usize::from(addr & 0xff)],
             0xfea0..=0xfeff => 0,
             0xff00 => self.joypad.read(),
@@ -165,10 +318,40 @@ impl Bus {
             0xff0f => self.interrupt_flags | 0xe0,
             0xff10..=0xff3f => self.apu.read(addr),
             0xff46 => self.dma.register,
-            0xff40..=0xff4b => self.ppu.read_register(addr),
+            0xff40..=0xff4b | 0xff4f | 0xff68..=0xff6b => self.ppu.read_register(addr),
+            0xff4c..=0xff7f if self.cgb => self.read_color_register(addr),
             0xff80..=0xfffe => self.hram[usize::from(addr - 0xff80)],
             0xffff => self.interrupt_enable,
             _ => 0xff,
+        }
+    }
+
+    fn read_color_register(&self, addr: u16) -> u8 {
+        match addr {
+            0xff4d => u8::from(self.double_speed()) << 7 | 0x7e | u8::from(self.speed_switch_armed),
+            0xff55 => u8::from(!self.hdma.active) << 7 | self.hdma.left,
+            // Bit 1 set: no infrared light is seen.
+            0xff56 => self.infrared | 0x3e,
+            0xff70 => self.wram_bank | 0xf8,
+            0xff72..=0xff74 => self.spare[usize::from(addr - 0xff72)],
+            0xff75 => self.spare[3] | 0x8f,
+            0xff76 | 0xff77 => {
+                let levels = self.apu.channel_levels();
+                let pair = usize::from(addr - 0xff76) * 2;
+                levels[pair] | levels[pair + 1] << 4
+            }
+            _ => 0xff,
+        }
+    }
+
+    fn write_color_register(&mut self, addr: u16, value: u8) {
+        match addr {
+            0xff4d => self.speed_switch_armed = value & 1 != 0,
+            0xff51..=0xff55 => self.write_hdma(addr, value),
+            0xff56 => self.infrared = value & 0xc1,
+            0xff70 => self.wram_bank = value & 7,
+            0xff72..=0xff75 => self.spare[usize::from(addr - 0xff72)] = value,
+            _ => {}
         }
     }
 
@@ -178,11 +361,14 @@ impl Bus {
             0x0000..=0x7fff => self.cart.write_rom(addr, value),
             0x8000..=0x9fff => {
                 if !self.ppu.vram_write_locked() {
-                    self.ppu.vram[usize::from(addr & 0x1fff)] = value;
+                    self.ppu.write_vram(addr, value);
                 }
             }
             0xa000..=0xbfff => self.cart.write_ram(addr, value),
-            0xc000..=0xfdff => self.wram[usize::from(addr & 0x1fff)] = value,
+            0xc000..=0xfdff => {
+                let index = self.wram_index(addr);
+                self.wram[index] = value;
+            }
             0xfe00..=0xfe9f => {
                 if !self.ppu.oam_write_locked() && self.dma.index == DMA_LENGTH {
                     self.ppu.oam[usize::from(addr & 0xff)] = value;
@@ -213,7 +399,8 @@ impl Bus {
                 self.dma.register = value;
                 self.dma.delay = 2;
             }
-            0xff40..=0xff4b => self.ppu.write_register(addr, value),
+            0xff40..=0xff4b | 0xff4f | 0xff68..=0xff6b => self.ppu.write_register(addr, value),
+            0xff4c..=0xff7f if self.cgb => self.write_color_register(addr, value),
             0xff80..=0xfffe => self.hram[usize::from(addr - 0xff80)] = value,
             0xffff => self.interrupt_enable = value,
             _ => {}
@@ -227,6 +414,7 @@ impl Bus {
         self.joypad.sync(io);
         self.timer.sync(io);
         io.bytes(&mut self.wram[..]);
+        io.u8(&mut self.wram_bank);
         io.bytes(&mut self.hram);
         io.u8(&mut self.interrupt_flags);
         io.u8(&mut self.interrupt_enable);
@@ -234,6 +422,15 @@ impl Bus {
         io.u16(&mut self.dma.source);
         io.u8(&mut self.dma.index);
         io.u8(&mut self.dma.delay);
+        io.u16(&mut self.hdma.source);
+        io.u16(&mut self.hdma.target);
+        io.u8(&mut self.hdma.left);
+        io.bool(&mut self.hdma.active);
+        io.bool(&mut self.hdma.due);
+        io.bool(&mut self.speed_switch_armed);
+        io.bool(&mut self.half_step);
+        io.u8(&mut self.infrared);
+        io.bytes(&mut self.spare);
         io.u8(&mut self.serial_data);
         io.u8(&mut self.serial_control);
         io.u8(&mut self.serial_left);

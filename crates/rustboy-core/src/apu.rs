@@ -204,6 +204,9 @@ impl Pulse {
     }
 }
 
+/// 2 MHz steps between a trigger and the start of the first wave period.
+const WAVE_TRIGGER_DELAY: u16 = 3;
+
 #[derive(Clone, Default)]
 struct Wave {
     enabled: bool,
@@ -214,16 +217,27 @@ struct Wave {
     timer: u16,
     length: Length,
     ram: [u8; 16],
+    /// The byte being played. A trigger does not refill it, so the first
+    /// sample still comes from the previous sound.
+    buffer: u8,
+    /// The channel read wave RAM in the last step of this M-cycle.
+    just_read: bool,
 }
 
 impl Wave {
     fn tick(&mut self) {
         // Twice the pulse clock: two steps per M-cycle.
         for _ in 0..2 {
+            self.just_read = false;
+            if !self.enabled {
+                continue;
+            }
             self.timer = self.timer.saturating_sub(1);
             if self.timer == 0 {
                 self.timer = 2048 - self.frequency;
                 self.position = (self.position + 1) & 31;
+                self.buffer = self.ram[usize::from(self.position >> 1)];
+                self.just_read = true;
             }
         }
     }
@@ -232,13 +246,42 @@ impl Wave {
         if !self.enabled || self.volume == 0 {
             return 0;
         }
-        let byte = self.ram[usize::from(self.position >> 1)];
         let sample = if self.position & 1 == 0 {
-            byte >> 4
+            self.buffer >> 4
         } else {
-            byte & 0xf
+            self.buffer & 0xf
         };
         sample >> (self.volume - 1)
+    }
+
+    /// The byte a CPU access to wave RAM reaches. While the channel plays, its
+    /// own address is on the bus; DMG hardware answers only at the moment the
+    /// channel reads.
+    fn ram_index(&self, addr: u16, cgb: bool) -> Option<usize> {
+        if !self.enabled {
+            Some(usize::from(addr & 0xf))
+        } else if cgb || self.just_read {
+            Some(usize::from(self.position >> 1))
+        } else {
+            None
+        }
+    }
+
+    fn trigger(&mut self, cgb: bool) {
+        // On DMG, restarting just as the channel reads corrupts the start of
+        // wave RAM with the bytes around the one being read.
+        if !cgb && self.enabled && self.timer == 1 {
+            let index = usize::from(((self.position + 1) & 31) >> 1);
+            if index < 4 {
+                self.ram[0] = self.ram[index];
+            } else {
+                let block = index & !3;
+                self.ram.copy_within(block..block + 4, 0);
+            }
+        }
+        self.enabled = self.dac_on;
+        self.position = 0;
+        self.timer = 2048 - self.frequency + WAVE_TRIGGER_DELAY;
     }
 
     fn sync(&mut self, io: &mut impl StateIo) {
@@ -250,6 +293,8 @@ impl Wave {
         io.u16(&mut self.timer);
         self.length.sync(io);
         io.bytes(&mut self.ram);
+        io.u8(&mut self.buffer);
+        io.bool(&mut self.just_read);
     }
 }
 
@@ -309,6 +354,7 @@ impl Noise {
 
 #[derive(Clone)]
 pub struct Apu {
+    cgb: bool,
     powered: bool,
     /// Last written values of NR10..=NR51.
     registers: [u8; 0x16],
@@ -328,8 +374,9 @@ pub struct Apu {
 }
 
 impl Apu {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(cgb: bool) -> Self {
         let mut apu = Self {
+            cgb,
             powered: true,
             registers: [0; 0x16],
             pulse1: Pulse::default(),
@@ -523,8 +570,10 @@ impl Apu {
                 self.registers[index] | READ_MASK[index]
             }
             0xff26 => u8::from(self.powered) << 7 | 0x70 | self.channels_on(),
-            // While playing, the channel owns wave RAM.
-            0xff30..=0xff3f if !self.wave.enabled => self.wave.ram[usize::from(addr & 0xf)],
+            0xff30..=0xff3f => self
+                .wave
+                .ram_index(addr, self.cgb)
+                .map_or(0xff, |index| self.wave.ram[index]),
             _ => 0xff,
         }
     }
@@ -533,15 +582,15 @@ impl Apu {
         match addr {
             0xff26 => self.set_power(value & 0x80 != 0),
             0xff30..=0xff3f => {
-                if !self.wave.enabled {
-                    self.wave.ram[usize::from(addr & 0xf)] = value;
+                if let Some(index) = self.wave.ram_index(addr, self.cgb) {
+                    self.wave.ram[index] = value;
                 }
             }
             0xff10..=0xff25 => {
                 if self.powered {
                     self.registers[usize::from(addr - 0xff10)] = value;
                     self.write_channel(addr, value);
-                } else {
+                } else if !self.cgb {
                     // On DMG the length counters stay writable.
                     match addr {
                         0xff11 => self.pulse1.length.left = 64 - u16::from(value & 0x3f),
@@ -598,9 +647,7 @@ impl Apu {
                     wave.enabled = false;
                 }
                 if value & 0x80 != 0 {
-                    wave.enabled = wave.dac_on;
-                    wave.position = 0;
-                    wave.timer = 2048 - wave.frequency;
+                    self.wave.trigger(self.cgb);
                 }
             }
             0xff20 => self.noise.length.left = 64 - u16::from(value & 0x3f),
@@ -649,10 +696,13 @@ impl Apu {
             self.wave = Wave::default();
             self.noise = Noise::default();
             self.wave.ram = ram;
-            self.pulse1.length.left = lengths[0];
-            self.pulse2.length.left = lengths[1];
-            self.wave.length.left = lengths[2];
-            self.noise.length.left = lengths[3];
+            // Only DMG length counters survive.
+            if !self.cgb {
+                self.pulse1.length.left = lengths[0];
+                self.pulse2.length.left = lengths[1];
+                self.wave.length.left = lengths[2];
+                self.noise.length.left = lengths[3];
+            }
         } else if !self.powered && on {
             self.sequencer = 0;
         }

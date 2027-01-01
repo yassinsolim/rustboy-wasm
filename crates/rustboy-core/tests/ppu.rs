@@ -42,7 +42,7 @@ fn draw(gb: &mut GameBoy, lcdc: u8) {
 }
 
 fn pixel(gb: &GameBoy, x: usize, y: usize) -> u8 {
-    gb.framebuffer()[y * 160 + x]
+    gb.framebuffer()[y * 160 + x] as u8
 }
 
 #[test]

@@ -65,7 +65,12 @@ fn cartridges_have_clean_valid_headers() {
 #[test]
 fn committed_roms_match_their_source() {
     for game in HOMEBREW {
-        let path = format!("{}/../../roms/{}.gb", env!("CARGO_MANIFEST_DIR"), game.id);
+        let ext = if game.color { "gbc" } else { "gb" };
+        let path = format!(
+            "{}/../../roms/{}.{ext}",
+            env!("CARGO_MANIFEST_DIR"),
+            game.id
+        );
         assert!(
             std::fs::read(&path).unwrap() == game.build().unwrap(),
             "{path} is stale; run `cargo run -p rustboy-roms --example export`"
@@ -80,7 +85,7 @@ fn every_game_animates_for_300_frames() {
         let mut frames = HashSet::new();
         for _ in 0..300 {
             hold(&mut gb, 0, 1);
-            let shades: HashSet<u8> = gb.framebuffer().iter().copied().collect();
+            let shades: HashSet<u16> = gb.framebuffer().iter().copied().collect();
             assert!(shades.len() >= 3, "{}: blank frame", game.id);
             frames.insert(gb.framebuffer().to_vec());
         }

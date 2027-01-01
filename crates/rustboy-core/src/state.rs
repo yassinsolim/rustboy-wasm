@@ -3,7 +3,7 @@
 use std::fmt;
 
 const MAGIC: &[u8; 4] = b"RBST";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const HEADER_LEN: usize = 9;
 const CHECKSUM_LEN: usize = 4;
 
@@ -52,6 +52,12 @@ pub(crate) trait StateIo {
         let mut b = v.to_le_bytes();
         self.bytes(&mut b);
         *v = u64::from_le_bytes(b);
+    }
+    /// Framebuffer contents, which a snapshot may leave out.
+    fn picture(&mut self, pixels: &mut [u16]) {
+        for pixel in pixels {
+            self.u16(pixel);
+        }
     }
 }
 
