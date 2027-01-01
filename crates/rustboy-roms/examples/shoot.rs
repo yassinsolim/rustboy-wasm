@@ -1,0 +1,31 @@
+//! Runs a ROM headless and writes a PGM screenshot, for quick visual checks:
+//! `cargo run -p rustboy-roms --example shoot -- ROM OUT.pgm [FRAMES[:BUTTONS]]...`
+//! where BUTTONS is a hex mask held for that many frames.
+
+use rustboy_core::GameBoy;
+use std::io::Write;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args().skip(1);
+    let (Some(rom), Some(out)) = (args.next(), args.next()) else {
+        return Err("usage: shoot ROM OUT.pgm [FRAMES[:BUTTONS]]...".into());
+    };
+    let mut gb = GameBoy::new(&std::fs::read(rom)?)?;
+    for step in args {
+        let (frames, buttons) = step.split_once(':').unwrap_or((&step, "0"));
+        gb.set_buttons(u8::from_str_radix(buttons, 16)?);
+        for _ in 0..frames.parse()? {
+            gb.run_frame();
+            gb.bus.apu.clear_samples();
+        }
+    }
+    let mut file = std::fs::File::create(out)?;
+    writeln!(file, "P5 160 144 3")?;
+    let pixels: Vec<u8> = gb.framebuffer().iter().map(|shade| 3 - shade).collect();
+    file.write_all(&pixels)?;
+    if !gb.bus.serial_log.is_empty() {
+        println!("{}", String::from_utf8_lossy(&gb.bus.serial_log));
+    }
+    println!("pc={:04x} locked={}", gb.cpu.pc, gb.cpu.locked);
+    Ok(())
+}

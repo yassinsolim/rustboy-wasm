@@ -1,0 +1,13 @@
+[package]
+name = "rustboy-roms"
+description = "SM83 assembler and three original homebrew Game Boy cartridges"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dev-dependencies]
+rustboy-core = { path = "../rustboy-core" }
+
+[lints]
+workspace = true
