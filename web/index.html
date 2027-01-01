@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>RUSTBOY WASM: Game Boy emulator and hardware debugger</title>
-    <meta name="description" content="A Game Boy (DMG-01) emulator in Rust and WebAssembly with a live hardware debugger and three original homebrew games." />
+    <meta name="description" content="A Game Boy (DMG-01) and Game Boy Color (CGB) emulator in Rust and WebAssembly with a live hardware debugger, 10-second rewind, and four original homebrew games." />
     <meta name="theme-color" content="#1b2140" />
     <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/src/style.css" />
@@ -12,7 +12,7 @@
   <body>
     <header class="top">
       <h1>RUSTBOY <span>WASM</span></h1>
-      <p>DMG-01 emulator and hardware debugger</p>
+      <p>DMG &amp; Game Boy Color emulator and hardware debugger</p>
       <nav>
         <button type="button" id="debugger-toggle" aria-controls="debugger">Debugger</button>
         <a href="https://github.com/yassinsolim/rustboy-wasm">Source</a>
@@ -52,6 +52,7 @@
         <div class="deck">
           <div class="row">
             <button type="button" id="pause">Pause</button>
+            <button type="button" id="rewind">Rewind <kbd>⌫</kbd></button>
             <button type="button" id="save-state">Save state <kbd>F5</kbd></button>
             <button type="button" id="load-state">Load state <kbd>F8</kbd></button>
             <button type="button" id="reset">Reset</button>
@@ -95,6 +96,7 @@
           <div><dt><kbd>Enter</kbd></dt><dd>Start</dd></div>
           <div><dt><kbd>Shift</kbd></dt><dd>Select</dd></div>
           <div><dt><kbd>Tab</kbd> held</dt><dd>4× speed</dd></div>
+          <div><dt><kbd>Backspace</kbd> held</dt><dd>Rewind (10 s)</dd></div>
           <div><dt><kbd>P</kbd> <kbd>N</kbd></dt><dd>Pause, step</dd></div>
         </dl>
         <p class="note" id="gamepad">Gamepads work too: press a button to connect one.</p>
@@ -118,6 +120,10 @@
           </section>
           <section>
             <h2>Video RAM tiles</h2>
+            <div class="segments" id="atlas-bank" role="group" aria-label="VRAM bank">
+              <button type="button" data-bank="0" aria-pressed="true">Bank 0</button>
+              <button type="button" data-bank="1" aria-pressed="false">Bank 1 (CGB)</button>
+            </div>
             <canvas id="atlas" width="128" height="192" aria-label="All 384 tiles in video RAM"></canvas>
             <p class="note" id="tile-info">Point at a tile for its address.</p>
           </section>

@@ -24,8 +24,17 @@ export class DebugView {
   readonly #sprites = byId<HTMLTableSectionElement>("sprites");
   readonly #atlas = byId<HTMLCanvasElement>("atlas");
   readonly #atlasContext = this.#atlas.getContext("2d")!;
+  #atlasBank = 0;
 
   constructor() {
+    document.querySelectorAll<HTMLElement>("#atlas-bank button").forEach((button) => {
+      button.addEventListener("click", () => {
+        this.#atlasBank = Number(button.dataset.bank) || 0;
+        document.querySelectorAll<HTMLElement>("#atlas-bank button").forEach((b) => {
+          b.setAttribute("aria-pressed", String(b === button));
+        });
+      });
+    });
     for (const name of [...WORDS, ...BYTES]) {
       const pair = document.createElement("div");
       const term = document.createElement("dt");
@@ -69,7 +78,7 @@ export class DebugView {
     state.channels.forEach((level, i) => (this.#meters[i]!.value = level));
     this.#updateCode(state);
     this.#updateSprites(state);
-    const pixels = new Uint8ClampedArray(emulator.atlas());
+    const pixels = new Uint8ClampedArray(emulator.atlas(this.#atlasBank));
     this.#atlasContext.putImageData(new ImageData(pixels, ATLAS.width, ATLAS.height), 0, 0);
   }
 

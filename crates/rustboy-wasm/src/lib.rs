@@ -5,17 +5,22 @@
 //! pixel buffers. Pointers are only valid until the next call, because any
 //! call may reallocate or grow memory.
 
+use rustboy_core::color;
 use rustboy_core::debug::{ATLAS_HEIGHT, ATLAS_WIDTH, active_sprites, render_tile_atlas};
-use rustboy_core::{GameBoy, SCREEN_HEIGHT, SCREEN_WIDTH};
+use rustboy_core::{GameBoy, Rewind, SCREEN_HEIGHT, SCREEN_WIDTH};
 use rustboy_roms::HOMEBREW;
 use std::cell::RefCell;
 use std::fmt::Write;
 
 /// Lines in the debugger's disassembly view.
 const LISTING: usize = 14;
+/// Ten seconds of rewind history at 60 FPS.
+const REWIND_FRAMES: usize = 600;
 
 struct Host {
     console: Option<GameBoy>,
+    rewind: Rewind,
+    color_corrected: bool,
     input: Vec<u8>,
     output: Vec<u8>,
     screen: Vec<u8>,
@@ -26,6 +31,8 @@ struct Host {
 thread_local! {
     static HOST: RefCell<Host> = RefCell::new(Host {
         console: None,
+        rewind: Rewind::new(REWIND_FRAMES),
+        color_corrected: true,
         input: Vec::new(),
         output: Vec::new(),
         screen: vec![0; SCREEN_WIDTH * SCREEN_HEIGHT * 4],
@@ -83,6 +90,7 @@ pub extern "C" fn load_rom() -> usize {
     host(
         |host| match GameBoy::new(&std::mem::take(&mut host.input)) {
             Ok(console) => {
+                host.rewind.clear();
                 host.console = Some(console);
                 0
             }
@@ -98,10 +106,11 @@ pub extern "C" fn cartridge_info() -> usize {
         let json = host.console.as_ref().map(|gb| {
             let cart = &gb.bus.cart;
             format!(
-                r#"{{"title":{},"mapper":"{:?}","battery":{},"requiresColor":{},"checksumOk":{},"id":"{:08x}"}}"#,
+                r#"{{"title":{},"mapper":"{:?}","battery":{},"color":{},"requiresColor":{},"checksumOk":{},"id":"{:08x}"}}"#,
                 json_string(&cart.title()),
                 cart.mapper(),
                 cart.has_battery(),
+                gb.bus.is_color(),
                 cart.requires_color(),
                 cart.header_checksum_ok(),
                 cart.fingerprint(),
@@ -114,7 +123,36 @@ pub extern "C" fn cartridge_info() -> usize {
 /// Runs to the next VBlank; returns T-cycles.
 #[unsafe(no_mangle)]
 pub extern "C" fn run_frame() -> u32 {
-    console(GameBoy::run_frame)
+    host(|host| {
+        if let Some(gb) = &mut host.console {
+            host.rewind.record(gb);
+            gb.run_frame()
+        } else {
+            0
+        }
+    })
+}
+
+/// Steps back one frame from the rewind buffer. Returns 1 if a frame was restored.
+#[unsafe(no_mangle)]
+pub extern "C" fn rewind_frame() -> u32 {
+    host(|host| {
+        if let Some(gb) = &mut host.console {
+            u32::from(host.rewind.step_back(gb))
+        } else {
+            0
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rewind_len() -> usize {
+    host(|host| host.rewind.len())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn set_color_correction(on: u32) {
+    host(|host| host.color_corrected = on != 0);
 }
 
 /// Runs one instruction; returns T-cycles.
@@ -125,7 +163,12 @@ pub extern "C" fn step() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn reset() {
-    console(GameBoy::reset);
+    host(|host| {
+        host.rewind.clear();
+        if let Some(gb) = &mut host.console {
+            gb.reset();
+        }
+    });
 }
 
 /// Bits 0-7: right, left, up, down, A, B, select, start.
@@ -151,20 +194,34 @@ pub extern "C" fn render_screen() -> *const u8 {
     host(|host| {
         if let Some(gb) = &host.console {
             let pixels = host.screen.as_chunks_mut::<4>().0;
-            for (pixel, &shade) in pixels.iter_mut().zip(gb.framebuffer()) {
-                *pixel = host.palette[usize::from(shade & 3)];
+            if gb.bus.is_color() {
+                let corrected = host.color_corrected;
+                for (pixel, &raw) in pixels.iter_mut().zip(gb.framebuffer()) {
+                    let [r, g, b] = color::to_rgb(raw, corrected);
+                    *pixel = [r, g, b, 255];
+                }
+            } else {
+                for (pixel, &shade) in pixels.iter_mut().zip(gb.framebuffer()) {
+                    *pixel = host.palette[usize::from(shade & 3)];
+                }
             }
         }
         host.screen.as_ptr()
     })
 }
 
-/// Draws the 384 VRAM tiles as 128×192 RGBA.
+/// Draws the 384 VRAM tiles of bank 0 as 128×192 RGBA.
 #[unsafe(no_mangle)]
 pub extern "C" fn render_atlas() -> *const u8 {
+    render_atlas_bank(0)
+}
+
+/// Draws the 384 VRAM tiles of `bank` (0 or 1 on CGB) as 128×192 RGBA.
+#[unsafe(no_mangle)]
+pub extern "C" fn render_atlas_bank(bank: usize) -> *const u8 {
     host(|host| {
         if let Some(gb) = &host.console {
-            render_tile_atlas(&gb.bus.ppu, &host.palette, &mut host.atlas);
+            render_tile_atlas(&gb.bus.ppu, bank, &host.palette, &mut host.atlas);
         }
         host.atlas.as_ptr()
     })

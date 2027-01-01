@@ -3,13 +3,16 @@
 
 use crate::state::StateIo;
 
-/// Divider bit that clocks the APU frame sequencer (512 Hz).
+/// Divider bit that clocks the APU frame sequencer (512 Hz). In double speed
+/// the divider runs twice as fast, so the next bit takes over.
 const APU_BIT: u16 = 1 << 12;
 /// Divider bit that shifts the serial port (8192 Hz).
 const SERIAL_BIT: u16 = 1 << 8;
 
 #[derive(Clone)]
 pub struct Timer {
+    /// The CPU, this timer and the serial port run at twice the usual clock.
+    pub double_speed: bool,
     div: u16,
     tima: u8,
     tma: u8,
@@ -23,9 +26,12 @@ pub struct Timer {
 }
 
 impl Timer {
-    pub(crate) fn new() -> Self {
+    /// The divider has been counting since power-on, for as long as the boot
+    /// ROM of the model takes.
+    pub(crate) fn new(cgb: bool) -> Self {
         Self {
-            div: 0xabc8,
+            double_speed: false,
+            div: if cgb { 0x1ea0 } else { 0xabc8 },
             tima: 0,
             tma: 0,
             tac: 0,
@@ -103,7 +109,12 @@ impl Timer {
     fn update(&mut self, div: u16, tac: u8) {
         let before = signal(self.div, self.tac);
         let falling = self.div & !div;
-        self.apu_edge |= falling & APU_BIT != 0;
+        let apu_bit = if self.double_speed {
+            APU_BIT << 1
+        } else {
+            APU_BIT
+        };
+        self.apu_edge |= falling & apu_bit != 0;
         self.serial_edge |= falling & SERIAL_BIT != 0;
         self.div = div;
         self.tac = tac;
@@ -115,6 +126,7 @@ impl Timer {
     }
 
     pub(crate) fn sync(&mut self, io: &mut impl StateIo) {
+        io.bool(&mut self.double_speed);
         io.u16(&mut self.div);
         io.u8(&mut self.tima);
         io.u8(&mut self.tma);

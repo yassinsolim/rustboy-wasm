@@ -1,15 +1,18 @@
-//! Game Boy (DMG-01) emulator core with no dependencies and no host I/O.
+//! Game Boy (DMG-01) and Game Boy Color (CGB) emulator core with no
+//! dependencies and no host I/O.
 //!
 //! The CPU drives everything: each memory access or internal delay advances the
 //! rest of the machine by one M-cycle (4 T-cycles) through [`mmu::Bus::tick`].
 
 pub mod apu;
+pub mod color;
 pub mod cpu;
 pub mod debug;
 pub mod joypad;
 pub mod mbc;
 pub mod mmu;
 pub mod ppu;
+mod rewind;
 mod state;
 pub mod timer;
 
@@ -19,6 +22,7 @@ pub use joypad::Button;
 pub use mbc::{CartError, Cartridge};
 pub use mmu::Bus;
 pub use ppu::{SCREEN_HEIGHT, SCREEN_WIDTH};
+pub use rewind::Rewind;
 pub use state::StateError;
 
 use state::{Reader, StateIo, Writer};
@@ -36,20 +40,37 @@ pub struct GameBoy {
 }
 
 impl GameBoy {
-    /// Inserts `rom` and starts in the state the DMG boot ROM leaves behind.
+    /// Inserts `rom` into the console it was made for: a Game Boy Color when
+    /// the header says it has colour features, otherwise a DMG. Starts in the
+    /// state the boot ROM leaves behind.
     pub fn new(rom: &[u8]) -> Result<Self, CartError> {
-        Ok(Self {
-            cpu: Cpu::post_boot(),
-            bus: Bus::new(Cartridge::new(rom)?),
-        })
+        let cart = Cartridge::new(rom)?;
+        let color = cart.supports_color();
+        Ok(Self::power_on(cart, color))
+    }
+
+    /// Like [`GameBoy::new`], with the console chosen by the caller. A DMG game
+    /// on a CGB gets the colour registers but no compatibility palettes.
+    pub fn with_color(rom: &[u8], color: bool) -> Result<Self, CartError> {
+        Ok(Self::power_on(Cartridge::new(rom)?, color))
+    }
+
+    fn power_on(cart: Cartridge, color: bool) -> Self {
+        Self {
+            cpu: if color {
+                Cpu::post_boot_color()
+            } else {
+                Cpu::post_boot()
+            },
+            bus: Bus::new(cart, color),
+        }
     }
 
     /// Restarts the game, keeping battery-backed cartridge RAM.
     pub fn reset(&mut self) {
         let mut cart = self.bus.cart.clone();
         cart.reset_mapper();
-        self.cpu = Cpu::post_boot();
-        self.bus = Bus::new(cart);
+        *self = Self::power_on(cart, self.bus.is_color());
     }
 
     /// Runs one instruction or interrupt dispatch and returns its T-cycles.
@@ -73,8 +94,10 @@ impl GameBoy {
         self.bus.set_buttons(mask);
     }
 
-    /// The last completed frame as 160×144 DMG shades (0 = lightest, 3 = darkest).
-    pub fn framebuffer(&self) -> &[u8] {
+    /// The last completed frame, 160×144 pixels. On a DMG they are shades
+    /// (0 = lightest, 3 = darkest), on a CGB 15-bit colours for
+    /// [`color::to_rgb`].
+    pub fn framebuffer(&self) -> &[u16] {
         self.bus.ppu.framebuffer()
     }
 

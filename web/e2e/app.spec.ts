@@ -230,6 +230,33 @@ test("sound reaches the audio thread and the buffer stays filled", async ({ page
   expect(Math.max(...(await levels()))).toBeGreaterThan(500);
 });
 
+test("Prism Runner runs in Game Boy Color mode and Backspace rewinds gameplay", async ({ page }) => {
+  await page.getByRole("button", { name: /Prism Runner/ }).click();
+  await expect(message(page)).toHaveText("Prism Runner is running.");
+  await expect(page.locator(".bezel-line span")).toHaveText("160×144 · 32,768 colours");
+  await page.waitForTimeout(400);
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(700);
+  const colors = await page.evaluate(() => {
+    const c = document.getElementById("screen") as HTMLCanvasElement;
+    const g = c.getContext("2d");
+    if (!g) return 8;
+    const data = g.getImageData(0, 0, c.width, c.height).data;
+    const uniq = new Set<number>();
+    for (let i = 0; i < data.length; i += 16) {
+      uniq.add((data[i]! << 16) | (data[i + 1]! << 8) | data[i + 2]!);
+    }
+    return uniq.size;
+  });
+  expect(colors).toBeGreaterThan(4);
+  const beforeRewind = await picture(page);
+  await page.keyboard.down("Backspace");
+  await page.waitForTimeout(450);
+  await page.keyboard.up("Backspace");
+  expect(await picture(page)).not.toBe(beforeRewind);
+  await shot(page, "prism-runner-cgb");
+});
+
 test.describe("phone", () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
 

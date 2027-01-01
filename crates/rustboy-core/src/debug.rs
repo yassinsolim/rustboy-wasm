@@ -143,14 +143,14 @@ impl GameBoy {
     }
 }
 
-/// Draws all 384 tiles, 16 per row, as 128×192 RGBA. `colors` maps colour
-/// index to RGBA.
-pub fn render_tile_atlas(ppu: &Ppu, colors: &[[u8; 4]; 4], out: &mut [u8]) {
+/// Draws the 384 tiles of a VRAM bank, 16 per row, as 128×192 RGBA. `colors`
+/// maps colour index to RGBA.
+pub fn render_tile_atlas(ppu: &Ppu, bank: usize, colors: &[[u8; 4]; 4], out: &mut [u8]) {
     assert_eq!(out.len(), ATLAS_WIDTH * ATLAS_HEIGHT * 4);
     for (i, pixel) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let (x, y) = (i % ATLAS_WIDTH, i / ATLAS_WIDTH);
         let tile = y / 8 * 16 + x / 8;
-        let color = ppu.tile_pixel(tile, (x % 8) as u8, (y % 8) as u8);
+        let color = ppu.tile_pixel(bank, tile, (x % 8) as u8, (y % 8) as u8);
         pixel.copy_from_slice(&colors[usize::from(color)]);
     }
 }

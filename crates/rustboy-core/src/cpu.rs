@@ -81,6 +81,21 @@ impl Cpu {
         [self.h, self.l] = v.to_be_bytes();
     }
 
+    /// Registers as left by the CGB boot ROM.
+    pub fn post_boot_color() -> Self {
+        Self {
+            a: 0x11,
+            f: FLAG_Z,
+            b: 0x00,
+            c: 0x00,
+            d: 0xff,
+            e: 0x56,
+            h: 0x00,
+            l: 0x0d,
+            ..Self::post_boot()
+        }
+    }
+
     /// Runs one instruction or interrupt dispatch; returns T-cycles.
     pub(crate) fn step(&mut self, bus: &mut Bus) -> u32 {
         if self.stopped {
@@ -89,6 +104,9 @@ impl Cpu {
             return 4;
         }
         let start = bus.cycles();
+        if !self.halted {
+            bus.run_hblank_dma();
+        }
         let pending = bus.pending_interrupts();
         if pending != 0 {
             self.halted = false;
@@ -263,7 +281,9 @@ impl Cpu {
             0x10 => {
                 self.fetch(bus);
                 bus.write(0xff04, 0);
-                self.stopped = bus.joypad.buttons() == 0;
+                if !bus.switch_speed() {
+                    self.stopped = bus.joypad.buttons() == 0;
+                }
             }
             0x18 => self.jump_relative(bus, true),
             0x20 | 0x28 | 0x30 | 0x38 => {

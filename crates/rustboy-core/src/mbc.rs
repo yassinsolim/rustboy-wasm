@@ -104,6 +104,7 @@ impl Rtc {
 #[derive(Clone)]
 pub struct Cartridge {
     rom: Vec<u8>,
+    fingerprint: u32,
     ram: Vec<u8>,
     mapper: Mapper,
     has_battery: bool,
@@ -149,6 +150,7 @@ impl Cartridge {
         let mut rom = data.to_vec();
         rom.resize(banks * ROM_BANK, 0xff);
         Ok(Self {
+            fingerprint: fnv1a(&rom),
             rom,
             ram: vec![0; ram_size],
             mapper,
@@ -189,6 +191,11 @@ impl Cartridge {
             .to_owned()
     }
 
+    /// Whether the game uses Game Boy Color features.
+    pub fn supports_color(&self) -> bool {
+        self.rom[0x143] & 0x80 != 0
+    }
+
     /// Whether the game refuses to run on monochrome hardware.
     pub fn requires_color(&self) -> bool {
         self.rom[0x143] == 0xc0
@@ -200,7 +207,7 @@ impl Cartridge {
 
     /// Identifies the ROM for saves and save states.
     pub fn fingerprint(&self) -> u32 {
-        fnv1a(&self.rom)
+        self.fingerprint
     }
 
     pub(crate) fn tick(&mut self) {
