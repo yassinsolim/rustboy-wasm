@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>RUSTBOY WASM: Game Boy emulator and hardware debugger</title>
+    <meta name="description" content="A Game Boy (DMG-01) emulator in Rust and WebAssembly with a live hardware debugger and three original homebrew games." />
+    <meta name="theme-color" content="#1b2140" />
+    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <header class="top">
+      <h1>RUSTBOY <span>WASM</span></h1>
+      <p>DMG-01 emulator and hardware debugger</p>
+      <nav>
+        <button type="button" id="debugger-toggle" aria-controls="debugger">Debugger</button>
+        <a href="https://github.com/yassinsolim/rustboy-wasm">Source</a>
+      </nav>
+    </header>
+
+    <main id="bench">
+      <section class="handheld-area" aria-label="Game Boy">
+        <div class="shell" id="shell">
+          <div class="bezel">
+            <div class="bezel-line"><i></i><span>160×144 · 4 shades</span><i></i></div>
+            <div class="led" aria-hidden="true">Power</div>
+            <canvas id="screen" width="160" height="144" tabindex="0" aria-label="Game screen"></canvas>
+          </div>
+          <div class="brand" aria-hidden="true">RUSTBOY</div>
+          <div class="pad" id="dpad" role="group" aria-label="D-pad">
+            <svg viewBox="0 0 120 120" aria-hidden="true">
+              <path class="cross" d="M44 6h32a5 5 0 0 1 5 5v28h28a5 5 0 0 1 5 5v32a5 5 0 0 1-5 5H81v28a5 5 0 0 1-5 5H44a5 5 0 0 1-5-5V81H11a5 5 0 0 1-5-5V44a5 5 0 0 1 5-5h28V11a5 5 0 0 1 5-5z" />
+              <circle class="dish" cx="60" cy="60" r="13" />
+              <path class="arrow" data-button="up" d="M60 14l8 12H52z" />
+              <path class="arrow" data-button="down" d="M60 106l8-12H52z" />
+              <path class="arrow" data-button="left" d="M14 60l12-8v16z" />
+              <path class="arrow" data-button="right" d="M106 60l-12-8v16z" />
+            </svg>
+          </div>
+          <div class="ab">
+            <button type="button" class="round" data-button="b" tabindex="-1" aria-label="B button"><span>B</span></button>
+            <button type="button" class="round" data-button="a" tabindex="-1" aria-label="A button"><span>A</span></button>
+          </div>
+          <div class="menu-keys">
+            <button type="button" class="pill" data-button="select" tabindex="-1"><i></i>Select</button>
+            <button type="button" class="pill" data-button="start" tabindex="-1"><i></i>Start</button>
+          </div>
+          <div class="speaker" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+        </div>
+
+        <div class="deck">
+          <div class="row">
+            <button type="button" id="pause">Pause</button>
+            <button type="button" id="save-state">Save state <kbd>F5</kbd></button>
+            <button type="button" id="load-state">Load state <kbd>F8</kbd></button>
+            <button type="button" id="reset">Reset</button>
+          </div>
+          <div class="row">
+            <div class="segments" id="speed" role="group" aria-label="Speed">
+              <button type="button" data-speed="1" aria-pressed="true">1×</button>
+              <button type="button" data-speed="2" aria-pressed="false">2×</button>
+              <button type="button" data-speed="4" aria-pressed="false">4×</button>
+            </div>
+            <button type="button" id="mute" aria-pressed="false">Mute</button>
+            <label class="volume">Volume <input type="range" id="volume" min="0" max="100" value="70" /></label>
+          </div>
+          <p id="message" role="status"></p>
+        </div>
+      </section>
+
+      <section class="shelf" aria-labelledby="shelf-title">
+        <h2 id="shelf-title">Cartridges</h2>
+        <div class="carts" id="carts"></div>
+        <label class="load" for="rom-file">
+          <strong>Load your own .gb</strong>
+          <span>or drop a file anywhere. It stays on this device.</span>
+          <input type="file" id="rom-file" accept=".gb,.gbc,.bin" />
+        </label>
+
+        <h2>Display</h2>
+        <div class="palettes" id="palettes" role="group" aria-label="LCD palette"></div>
+        <div class="row">
+          <div class="segments" id="shells" role="group" aria-label="Shell">
+            <button type="button" data-shell="dmg">Classic</button>
+            <button type="button" data-shell="pocket">Pocket</button>
+          </div>
+          <label class="check"><input type="checkbox" id="grid" /> Pixel grid</label>
+        </div>
+
+        <h2>Controls</h2>
+        <dl class="keys">
+          <div><dt><kbd>←</kbd><kbd>↑</kbd><kbd>↓</kbd><kbd>→</kbd></dt><dd>D-pad</dd></div>
+          <div><dt><kbd>X</kbd> <kbd>Z</kbd></dt><dd>A, B</dd></div>
+          <div><dt><kbd>Enter</kbd></dt><dd>Start</dd></div>
+          <div><dt><kbd>Shift</kbd></dt><dd>Select</dd></div>
+          <div><dt><kbd>Tab</kbd> held</dt><dd>4× speed</dd></div>
+          <div><dt><kbd>P</kbd> <kbd>N</kbd></dt><dd>Pause, step</dd></div>
+        </dl>
+        <p class="note" id="gamepad">Gamepads work too: press a button to connect one.</p>
+      </section>
+
+      <aside class="debugger" id="debugger" aria-label="Hardware debugger">
+        <div class="debug-bar">
+          <button type="button" id="debug-run">Pause</button>
+          <button type="button" id="step">Step opcode</button>
+          <button type="button" id="step-frame">Step frame</button>
+          <span id="cpu-status"></span>
+        </div>
+        <dl class="registers" id="registers"></dl>
+        <div class="flags" id="flags" role="group" aria-label="CPU flags"></div>
+        <div class="debug-columns">
+          <section>
+            <h2>Disassembly</h2>
+            <ol class="code" id="code"></ol>
+            <h2>Sound channels</h2>
+            <div class="meters" id="meters"></div>
+          </section>
+          <section>
+            <h2>Video RAM tiles</h2>
+            <canvas id="atlas" width="128" height="192" aria-label="All 384 tiles in video RAM"></canvas>
+            <p class="note" id="tile-info">Point at a tile for its address.</p>
+          </section>
+        </div>
+        <h2>Sprites on screen <span id="sprite-count"></span></h2>
+        <div class="sprites">
+          <table>
+            <thead><tr><th>OAM</th><th>X</th><th>Y</th><th>Tile</th><th>Palette</th><th>Flip</th><th>Layer</th></tr></thead>
+            <tbody id="sprites"></tbody>
+          </table>
+        </div>
+      </aside>
+    </main>
+
+    <div class="drop" id="drop" hidden>Drop the .gb file to insert it</div>
+    <noscript>RUSTBOY needs JavaScript and WebAssembly.</noscript>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
