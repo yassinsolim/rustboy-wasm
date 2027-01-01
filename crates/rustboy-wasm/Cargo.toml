@@ -1,0 +1,17 @@
+[package]
+name = "rustboy-wasm"
+description = "WebAssembly interface for the rustboy emulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rustboy-core = { path = "../rustboy-core" }
+rustboy-roms = { path = "../rustboy-roms" }
+
+[lints]
+workspace = true
